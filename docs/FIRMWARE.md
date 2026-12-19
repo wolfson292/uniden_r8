@@ -43,11 +43,34 @@ From v141 to v145, the UI, DSP and GPS code changed, along with 782 more camera 
 - **`BLES` is plaintext**. It's the firmware for the Attowave BTM10 BLE module, a Dialog DA145xx (Cortex-M0, load address `0x07FC0000`, initial SP `0x07FCF1A8`, reset `0x07FC056D`). Everything in [UNDOCUMENTED_COMMANDS.md](UNDOCUMENTED_COMMANDS.md) and the confirmed GATT table in [PROTOCOL.md](PROTOCOL.md) comes from here.
   - The GATT DB sits at `0xCCD0` (UUIDs) and `0xCD70` (`custs1` attribute table, 20-byte entries: `uuid*, uuid_len, perm, max_len, len, value*`).
   - The phone-command classifier is at `0x6288`, the BTreq→UART forwarder at `0x64d4`, and the UART-command classifier at `0x6c04`.
-  - The image also contains the Salsa20/ChaCha constant `expand 16-byte k` (`0xC4D4`). It's a lead on how the BLE download path or the encrypted images are handled; not yet followed up.
+  - The image contains the ChaCha constant `expand 16-byte k` (`0xC4D4`). It's the Dialog SDK random-number generator, **not** firmware crypto; see below.
 
 ### R8W difference
 
 R8W v144.113.127 adds `LSRS` (laser, v123) and `N2DS` (second DSP, v113) sections. Its `BLES` is a 1.1 MB **ESP32-C3** ESP-IDF v5.0.8 image (checksum OK). The toolkit extracts its segments. That image carries the Wi-Fi OTA code, a CA bundle, and the extra commands listed under "R8W only" in UNDOCUMENTED_COMMANDS.md.
+
+## The ChaCha constant in `BLES`: it's the RNG, not firmware crypto
+
+`expand 16-byte k` at `0xC4D4` is immediately followed by the ChaCha quarter-round index schedule. First come the columns `0,4,8,12 / 1,5,9,13 / …`, then the diagonals `0,5,10,15 / 1,6,11,12 / …`. The string `DA14585` sits just before it. The code that uses it:
+
+| addr | function | what it does |
+|---|---|---|
+| `0x1020` | quarter-round | `a+=b; d^=a; d<<<=16; c+=d; b^=c; b<<<=12; …8; …7`, i.e. **ChaCha** (Salsa20 rotates 7/9/13/18) |
+| `0x1078` | block | state = tau ‖ key[16] ‖ key[16] ‖ 0,0 ‖ 64-bit counter. Runs 10 double rounds (**ChaCha20, 128-bit key**) and writes 16 output words to `0x07FCF1C0` |
+| `0x10F8` | seed(key[16]) | copies the key and zeroes the counter |
+| `0x1118` | next_u32() | returns the next buffered word, generating a block when the buffer is empty |
+| `0x1588` | boot init | calls `0x14A0`, which reads noise from radio registers `0x5000_2xxx` (the DA14585 TRNG), then seed(trng_bits) |
+| `0x08D2` / `0x08DA` / `0x08BA` | `rand()` / `srand(u32)` / fill-32-random-bytes | wrappers registered at `0xC358` in a table that mixes ROM (`0x07F0xxxx`) and RAM (`0x07FCxxxx`) function pointers. That's how SDK6 patches the DA14585 mask-ROM BLE stack |
+
+This is Dialog SDK6's ChaCha20 **CSPRNG** (`trng_acquire()` → `csprng_seed()` / `csprng_get_next_uint32()`). The ROM BLE stack uses it for random addresses and pairing keys and nonces. The key comes from radio noise at every boot, so there is **no static key** in the image. Nothing else references the constant.
+
+No other crypto is present. There is no AES S-box (the DA14585 has hardware AES, which the ROM stack uses for link encryption), and no SHA, MD5, XTEA or P-256 constants. The only other table is a standard CRC-32 table (`0xC5B4`, used by `crc32()` at `0x248C`). Its single caller is the download writer at `0x7B4E`, which handles each 1024-byte block like this:
+- erases a 4 KB sector of the module's SPI flash at each sector boundary (opcode `0x20`, via `0x19CC`)
+- programs four 256-byte pages (`0x1BA8`)
+- folds the block into a running **XOR checksum**
+- for image type `0x0B` only, also computes a CRC-32
+
+**Conclusion:** the BLE module stores the update images exactly as received and doesn't decrypt them. Whatever protects `ui_nu`, `dsp_nu`, `gps_nu`, `STSD` and the GPS DB lives in the main MCU's bootloader, which isn't in the update file.
 
 ## Reproducing
 
@@ -60,4 +83,5 @@ python3 Uniden-Firmware-Decompilation-Tool/tools/rseries.py extract R8_v145.113.
 python3 tools/ble_xref.py out/11-BLES.raw.bin BTreqFACT BTreqSPDD RDreqREPR
 python3 tools/ble_dis.py  out/11-BLES.raw.bin 6288 6472     # phone-command classifier
 python3 tools/ble_gatt.py out/11-BLES.raw.bin               # GATT table dump
+python3 tools/ble_callers.py out/11-BLES.raw.bin 10f8 1118   # who calls the CSPRNG seed / next
 ```
