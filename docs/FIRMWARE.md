@@ -12,7 +12,7 @@ As of 2026-12-18:
 | `R8_20260407.zip` (previous one analysed here) | `R8_v141.111.125_db260407.bin`, SHA-256 `2bf37ed4c37f2f245dac7a70ca3b3beb84682890d49f55c3784f902b63a6e443` | |
 | `R4R8_R4WR8W_GPS_DB_20261110.zip` | standalone camera DB, 217,100 B | |
 | `R8W_20261113.zip` | `R8W_v144.113.127_db261110.bin` | for comparison only |
-| `Uniden R Series Tool v2.27` (Win/Mac) | USB updater, talks to the CP210x serial port | |
+| `Uniden R Series Tool v2.27` (Win/Mac) | USB updater, talks to the CP210x serial port | protocol in [USB_UPDATE.md](USB_UPDATE.md) |
 
 The R8 page lists 19 firmware drops from `R8_20221121` to `R8_20261113`. The GPS DB updates quarterly-ish.
 
@@ -30,7 +30,7 @@ The container is a sequence of sections. Each section is followed by a short fra
 | `dsp_nu` | `DRSWDSP` | v111, 118,784 B | **v113**, 119,296 B | opaque (7.998) | radar DSP MCU |
 | `gps_nu` | `DRSWSUB` | v125 | **v126**, 46,592 B | opaque (7.995) | GPS sub-MCU |
 | `GPSD:AEUS` | `AEUS` | 20260407, 12,583 POIs | **20261110, 13,365 POIs** | AES-128 | US camera DB |
-| `STSD` | `DRSWSTS` | v107, 2,211,828 B | v107 (unchanged) | opaque (7.992) | voice/sound DB |
+| `STSD` | `DRSWSTS` | v107, 2,211,840 B | v107 (unchanged) | **obfuscated**, transpose + `0xE1`; decodes to a Lapis phrase ROM | voice DB |
 | `BLES` | `DRSWBLE` | v113, 54,272 B | v113, **byte-identical** | **plaintext ARM Thumb** (6.85) | BLE module firmware |
 | footer | `NMGF` | v100 | v100 | plaintext | |
 
@@ -38,8 +38,16 @@ From v141 to v145, the UI, DSP and GPS code changed, along with 782 more camera 
 
 ### What's encrypted and what isn't
 
-- The UI, DSP, GPS and sound images are ciphertext, with entropy ≈ 8.0 and no structure. No public tool decrypts the R8's. The R7 toolkit's `transpose-210` encoding does not apply.
-- The R8's GPS DB is AES-128 (`AEUS` tag; `AENZ`, `AEIL` and `AEEU` exist for other regions). The toolkit only reads the record count from the trailer. Its `rseries_gpsdb.py export` refuses non-R7 models.
+- The UI, DSP and GPS images are ciphertext, with entropy ≈ 8.0 and no structure. The USB updater sends them to the detector byte for byte ([USB_UPDATE.md](USB_UPDATE.md)), so each MCU's **bootloader** decrypts them. Neither the tool nor the BLE module has a key. No public tool decrypts them, and the R7 toolkit's `transpose-210` encoding does not apply.
+- **`STSD` (voice DB) is only obfuscated.** It uses the R Series Tool's `OldModelDecoder`: a 2-bit-plane transpose of each 4-byte group, then subtracting `0xE1`. The tool undoes this itself before sending the data over USB. Decoding gives:
+  - a Lapis speech-LSI ROM: a `55 AA` marker at `0x74`, then **245 phrase entries** at `0x80`–`0x828`
+  - each entry is 8 bytes, `[07][start:u24 BE][format][end:u24 BE]`, with absolute addresses
+  - a second table (probably sentences or sequences) at `0x828`–`0x2080`
+  - compressed audio from `0x2080` to `0x21B94B`, where the data ends exactly
+  - a 12-byte trailer that decodes to version **107** and the text `UNIDENFR`
+
+  The phrase data isn't OKI/Dialogic ADPCM (it decodes to noise), so it's probably Lapis' own HQ-ADPCM. `tools/r8_extract.py` splits it into one file per phrase.
+- The R8's GPS DB is AES-128 (`AEUS` tag; `AENZ`, `AEIL` and `AEEU` exist for other regions). It's sent to the detector still encrypted, so the key is in the UI MCU. The 12-byte trailer is plaintext: `poi_count:u32`, `version:u32` (YYYYMMDD), then the region tag. Pre-R4 databases (`LRDB`/`DFDB`/`IRDB`) are transposed with keys `0xD2`/`0xC2`/`0xE2`. Its `rseries_gpsdb.py export` refuses non-R7 models.
 - **`BLES` is plaintext**. It's the firmware for the Attowave BTM10 BLE module, a Dialog DA145xx (Cortex-M0, load address `0x07FC0000`, initial SP `0x07FCF1A8`, reset `0x07FC056D`). Everything in [UNDOCUMENTED_COMMANDS.md](UNDOCUMENTED_COMMANDS.md) and the confirmed GATT table in [PROTOCOL.md](PROTOCOL.md) comes from here.
   - The GATT DB sits at `0xCCD0` (UUIDs) and `0xCD70` (`custs1` attribute table, 20-byte entries: `uuid*, uuid_len, perm, max_len, len, value*`).
   - The phone-command classifier is at `0x6288`, the BTreq→UART forwarder at `0x64d4`, and the UART-command classifier at `0x6c04`.
@@ -70,12 +78,33 @@ No other crypto is present. There is no AES S-box (the DA14585 has hardware AES,
 - folds the block into a running **XOR checksum**
 - for image type `0x0B` only, also computes a CRC-32
 
-**Conclusion:** the BLE module stores the update images exactly as received and doesn't decrypt them. Whatever protects `ui_nu`, `dsp_nu`, `gps_nu`, `STSD` and the GPS DB lives in the main MCU's bootloader, which isn't in the update file.
+**Conclusion:** the BLE module stores the update images exactly as received and doesn't decrypt them. The USB tool doesn't either ([USB_UPDATE.md](USB_UPDATE.md)). Whatever protects `ui_nu`, `dsp_nu`, `gps_nu` and the GPS DB lives in the main MCUs' bootloaders, which aren't in the update file. `STSD` is the exception: it's merely obfuscated (above).
+
+## Container format (as parsed by Uniden's own tool)
+
+From `FWFileInfo.ReadNewFWFileInfo` in R Series Tool v2.27. All integers are little-endian.
+
+1. **Header**, 12 bytes:
+   - `ui_len:u24`
+   - `flag:u8`: `1` means a second 12-byte header follows, with `sound_len:u32` at bytes 8–11 (models before the R4)
+   - `dsp_len:u32`
+   - `gps_len:u32`
+2. **Legacy MCU sections**, in the order UI, DSP, GPS. Each is padded to `(len/512 + 1) × 512`, so a full extra page is added even when the length is an exact multiple. A 9-byte trailer follows: `ver:u16` (bits 0–9 version, 10–15 model id, R8 = 18), then `DRSWMAI` / `DRSWDSP` / `DRSWSUB`.
+3. **Tagged sections**, until `NMGF`. Each has a 12-byte header: `tag[4]`, `00 00 00 0C`… (header size), then `len:u32`. The body depends on the tag:
+   - `GPSD` / `GASD`: `len` bytes (the last 12 are the trailer), then `DRSWGDB` / `DRSWGAE`. `GASD` has 2 extra bytes before its terminator.
+   - `??SD` (`STSD`, `SUSD`): `len` bytes (the last 12 are an obfuscated version trailer), then `DRSWSTS` / `DRSWSUS`. `SUSD` has 2 extra bytes.
+   - everything else (`BLES`, `KEYS`, `LSRS`, `STUI`, `STDS`, `STGP`, `N2UI`, `N2DS`, `N3DS`, `N2GP`, `N3GP`): padded like the legacy sections, plus a 9-byte `ver:u16 + DRSWxxx` trailer.
+   - `NMGF`: the 12-byte footer, ending with `format:u32` (R8: 100, R8W: 109). Its presence marks a "merged" file, which the tool requires before it will flash an R8 UI MCU (`REN`).
+
+The standalone camera-DB download (`R4R8_R4WR8W_GPS_DB_*.bin`) is a bare `GPSD` body with the same 12-byte trailer.
 
 ## Reproducing
 
 ```sh
-# toolkit (read its code first; it's stdlib-only)
+# this repo's extractor (stdlib only): sections + decoded voice DB + phrase split + BLE ELF + manifest
+python3 tools/r8_extract.py --info R8_v145.113.126_db261110.bin
+python3 tools/r8_extract.py R8_v145.113.126_db261110.bin out/      # out/ must be empty
+# or the third-party toolkit (read its code first; it's stdlib-only)
 git clone https://github.com/Ashwin-Iyer1/Uniden-Firmware-Decompilation-Tool
 python3 Uniden-Firmware-Decompilation-Tool/tools/rseries.py inspect R8_v145.113.126_db261110.bin
 python3 Uniden-Firmware-Decompilation-Tool/tools/rseries.py extract R8_v145.113.126_db261110.bin out/   # out/ must be empty
