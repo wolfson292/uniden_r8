@@ -1,0 +1,10 @@
+# Never commit Uniden's copyrighted firmware/app or anything derived 1:1 from them
+*.bin
+*.zip
+*.apk
+*.xapk
+jadx/
+extract/
+assets/
+.venv/
+__pycache__/
