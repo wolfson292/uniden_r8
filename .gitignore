@@ -8,3 +8,7 @@ extract/
 assets/
 .venv/
 __pycache__/
+
+# Private working files: downloads, decompiled code, firmware, security notes (never publish)
+/private/
+.DS_Store
